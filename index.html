@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>実験データ比較ビューア</title>
+<meta name="claude:search" content="実験データ比較ビューア。CSV・TSV・テキスト・Excel(xlsx)・画像を読み込み、複数条件の測定結果を1枚のグラフに重ねて比べるツールです。規格化・段積み・対数軸・ピーク合わせをボタンで切替でき、ピーク位置やFWHM・積分値などの代表値を自動抽出して表にし、2系列の差分や比率も描けます。構造実験の時刻歴や荷重-変形の履歴ループ、分光やX線回折のスペクトル比較にも使えるデータビューアです。">
 <style>
 /* ===== デザイントークン（カラーはデータビズ検証済みパレット） ===== */
 :root{
@@ -469,6 +470,33 @@ table.data .sw{display:inline-block; width:9px; height:9px; border-radius:2.5px;
   </div>
 </div>
 
+<!-- 確認・入力（ブラウザ標準のダイアログが使えない環境でも動くように） -->
+<div class="modal" id="askModal">
+  <div class="box" style="width:min(430px,100%)">
+    <header><h3 id="askTitle">確認</h3></header>
+    <div class="body">
+      <p id="askMsg" style="margin:0 0 10px; white-space:pre-wrap"></p>
+      <input type="text" id="askInput" style="width:100%" hidden>
+    </div>
+    <footer>
+      <button class="btn" id="askNo">キャンセル</button>
+      <button class="btn primary" id="askYes">OK</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 保存が使えない環境での書き出し表示 -->
+<div class="modal" id="outModal">
+  <div class="box">
+    <header><h3 id="outTitle">書き出し</h3></header>
+    <div class="body" id="outBody"></div>
+    <footer>
+      <button class="btn" data-close>閉じる</button>
+      <button class="btn primary" id="outCopy">コピー</button>
+    </footer>
+  </div>
+</div>
+
 <div class="lightbox" id="lightbox"><div><img id="lbImg" alt=""><div class="lb-cap" id="lbCap"></div></div></div>
 <div class="toast" id="toast"></div>
 <script>
@@ -498,19 +526,80 @@ function median(a){
   const b = [...a].sort((x, y) => x - y), m = b.length >> 1;
   return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2;
 }
+let askResolve = null;
+function uiAsk(opts){
+  return new Promise(res => {
+    askResolve = res;
+    $('#askTitle').textContent = opts.title || '確認';
+    $('#askMsg').textContent = opts.message || '';
+    const inp = $('#askInput');
+    inp.hidden = !opts.input;
+    if (opts.input) inp.value = opts.value || '';
+    $('#askYes').textContent = opts.ok || 'OK';
+    $('#askYes').classList.toggle('danger', !!opts.danger);
+    $('#askModal').classList.add('on');
+    setTimeout(() => (opts.input ? inp : $('#askYes')).focus(), 40);
+  });
+}
+const uiConfirm = (message, opts) => uiAsk(Object.assign({ message: message }, opts)).then(v => v !== null);
+const uiPrompt = (title, value) => uiAsk({ title: title, input: true, value: value });
+function askDone(v){
+  const r = askResolve; askResolve = null;
+  $('#askModal').classList.remove('on');
+  if (r) r(v);
+}
 let toastTimer = null;
 function toast(msg, ms = 2600){
   const t = $('#toast'); t.textContent = msg; t.classList.add('on');
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), ms);
 }
-function download(name, text, mime = 'text/plain;charset=utf-8'){
-  const url = URL.createObjectURL(new Blob([text], { type: mime }));
+/* 書き出し先：claude.ai公開版では downloads 機能、ローカルHTMLでは通常のダウンロード */
+const EMBEDDED = (() => { try { return window.self !== window.top; } catch (_) { return true; } })();
+let claudeDL = null;
+if (typeof window.claude === 'object' && window.claude && typeof window.claude.use === 'function'){
+  try { window.claude.use('downloads').then(d => { claudeDL = d; }).catch(() => {}); } catch (_) {}
+}
+function mimeOf(name){
+  const e = (name.split('.').pop() || '').toLowerCase();
+  return e === 'png' ? 'image/png' : e === 'csv' ? 'text/csv;charset=utf-8'
+    : e === 'json' ? 'application/json' : 'text/plain;charset=utf-8';
+}
+function saveLocal(name, data){
+  const blob = data instanceof Blob ? data : new Blob([data], { type: mimeOf(name) });
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = url; a.download = name; a.click();
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
+function saveFile(name, data){
+  if (claudeDL){
+    claudeDL.save({ filename: name, data })
+      .then(() => toast(name + ' を保存しました'))
+      .catch(err => { if (!err || err.code !== 'declined') showExport(name, data); });
+    return;
+  }
+  if (!EMBEDDED){ saveLocal(name, data); toast(name + ' を保存しました'); return; }
+  showExport(name, data);
+}
+/* ダウンロードが使えない環境向け：中身を画面に出してコピー／右クリック保存してもらう */
+function showExport(name, data){
+  const body = $('#outBody');
+  $('#outTitle').textContent = name;
+  if (data instanceof Blob){
+    const url = URL.createObjectURL(data);
+    body.innerHTML = '<p class="note" style="margin:0 0 8px">画像を右クリック →「名前を付けて画像を保存」で保存できます。</p>' +
+      '<img src="' + url + '" alt="" style="max-width:100%;border:1px solid var(--border);border-radius:8px">';
+  } else {
+    body.innerHTML = '<p class="note" style="margin:0 0 8px">下の内容をコピーして、Excelやテキストエディタに貼り付けてください。</p>' +
+      '<textarea id="outText" readonly spellcheck="false"></textarea>';
+    $('#outText').value = String(data);
+  }
+  $('#outCopy').hidden = data instanceof Blob;
+  $('#outModal').classList.add('on');
+}
+function download(name, text){ saveFile(name, text); }
 /* Excelが文字化けしないようBOM付きUTF-8でCSVを書き出す */
-function downloadCsv(name, text){ download(name, '﻿' + text, 'text/csv;charset=utf-8'); }
+function downloadCsv(name, text){ saveFile(name, '﻿' + text); }
 function csvCell(v){
   const s = (v === null || v === undefined) ? '' : String(v);
   return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
@@ -1559,12 +1648,10 @@ class Plot {
     ctx.fillStyle = cssVar('--surface-1') || '#fff';
     ctx.fillRect(0, 0, c.width, c.height);
     this.render(ctx, this.cssW, this.cssH, s, true);
-    c.toBlob(b => {
-      const url = URL.createObjectURL(b);
-      const a = document.createElement('a');
-      a.href = url; a.download = name; a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
-    }, 'image/png');
+    const u = c.toDataURL('image/png'), bin = atob(u.slice(u.indexOf(',') + 1));
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    saveFile(name, new Blob([arr], { type: 'image/png' }));
   }
 }
 function escapeHtml(s){
@@ -1968,7 +2055,7 @@ $('#tabs').addEventListener('click', e => {
 });
 
 /* サイドバー */
-$('#dsList').addEventListener('click', e => {
+$('#dsList').addEventListener('click', async e => {
   const btn = e.target.closest('[data-act]');
   const grp = e.target.closest('.src-group');
   const row = e.target.closest('.ds-item');
@@ -1978,7 +2065,7 @@ $('#dsList').addEventListener('click', e => {
   const act = btn.dataset.act;
   if (act === 'cols'){ openColModal(src); return; }
   if (act === 'delsrc'){
-    if (!confirm(src.name + ' を削除しますか？')) return;
+    if (!await uiConfirm(src.name + ' を削除します。よろしいですか？', { title: 'ファイルの削除', ok: '削除', danger: true })) return;
     state.sources = state.sources.filter(s => s.id !== src.id);
     state.datasets = state.datasets.filter(x => x.srcId !== src.id);
     ptCache.clear(); renderAll(); return;
@@ -1993,7 +2080,7 @@ $('#dsList').addEventListener('click', e => {
     inp.click(); return;
   }
   if (act === 'rename'){
-    const nm = prompt('系列名', d.name);
+    const nm = await uiPrompt('系列名', d.name);
     if (nm !== null && nm.trim() !== ''){ d.name = nm.trim(); renderAll(); }
     return;
   }
@@ -2009,7 +2096,8 @@ function toHex(c){
 $('#btnAllOn').addEventListener('click', () => { state.datasets.forEach(d => d.visible = true); renderAll(); });
 $('#btnAllOff').addEventListener('click', () => { state.datasets.forEach(d => d.visible = false); renderAll(); });
 $('#btnClearAll').addEventListener('click', async () => {
-  if (!confirm('読み込んだデータ・画像・設定をすべて消します。よろしいですか？\n（「保存」でJSONに書き出しておけば復元できます）')) return;
+  if (!await uiConfirm('読み込んだデータ・画像・設定をすべて消します。\n（「保存」でJSONに書き出しておけば、あとで復元できます）',
+      { title: '全消去', ok: '全部消す', danger: true })) return;
   state.sources = []; state.datasets = []; state.images = [];
   state.ui.a = state.ui.b = state.ui.tableSel = null; state.ui.slotSeq = 0;
   ptCache.clear(); await Store.clear(); saveOff = false; setSaveState('');
@@ -2076,9 +2164,8 @@ $('#btnTblCsv').addEventListener('click', () => {
 $('#btnExportProj').addEventListener('click', () => {
   if (!state.sources.length && !state.images.length) return toast('保存するものがありません');
   const d = new Date(), p = n => String(n).padStart(2, '0');
-  download('experiment_project_' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '.json',
-    JSON.stringify(snapshot()), 'application/json');
-  toast('JSONに書き出しました');
+  saveFile('experiment_project_' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '.json',
+    JSON.stringify(snapshot()));
 });
 
 /* テーマ */
@@ -2114,7 +2201,24 @@ $('#imgBody').addEventListener('input', e => {
 $('#lightbox').addEventListener('click', () => $('#lightbox').classList.remove('on'));
 
 /* モーダル */
-function closeModals(){ $$('.modal').forEach(m => m.classList.remove('on')); $('#lightbox').classList.remove('on'); }
+function closeModals(){
+  if (askResolve) askDone(null);
+  $$('.modal').forEach(m => m.classList.remove('on'));
+  $('#lightbox').classList.remove('on');
+}
+$('#askYes').addEventListener('click', () => askDone($('#askInput').hidden ? true : $('#askInput').value));
+$('#askNo').addEventListener('click', () => askDone(null));
+$('#askInput').addEventListener('keydown', e => { if (e.key === 'Enter') askDone($('#askInput').value); });
+$('#outCopy').addEventListener('click', async () => {
+  const t = $('#outText');
+  if (!t) return;
+  t.select();
+  try { await navigator.clipboard.writeText(t.value); toast('コピーしました'); }
+  catch (_) {
+    try { document.execCommand('copy'); toast('コピーしました'); }
+    catch (__) { toast('Ctrl+C でコピーしてください'); }
+  }
+});
 document.addEventListener('click', e => { if (e.target.closest('[data-close]')) closeModals(); });
 $$('.modal').forEach(m => m.addEventListener('click', e => { if (e.target === m) closeModals(); }));
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModals(); });
